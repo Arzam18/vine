@@ -1,0 +1,202 @@
+name: Build Android ARM64 NEON DotProd
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install Build Tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential curl unzip python3 file binutils
+
+      - name: Install Android NDK r27c
+        run: |
+          set -euo pipefail
+          NDK_ARCHIVE="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
+          NDK_ROOT="$RUNNER_TEMP/android-ndk-r27c"
+
+          curl -fL --retry 4 --retry-delay 2 \
+            https://dl.google.com/android/repository/android-ndk-r27c-linux.zip \
+            -o "$NDK_ARCHIVE"
+
+          unzip -q "$NDK_ARCHIVE" -d "$RUNNER_TEMP"
+          test -x "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++"
+
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "VINE_CXX=$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++" >> "$GITHUB_ENV"
+          "$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang++" --version
+
+      - name: Download Vine Neural Networks
+        run: |
+          set -euo pipefail
+
+          VALUE_URL="https://raw.githubusercontent.com/vine-chess/vine-networks/main/value/net59.vn"
+          POLICY_URL="https://raw.githubusercontent.com/vine-chess/vine-networks/main/policy/net23.pn"
+
+          echo "Downloading default value network: net59.vn"
+          curl -fL --retry 4 --retry-delay 2 "$VALUE_URL" -o net59.vn
+
+          echo "Downloading default policy network: net23.pn"
+          curl -fL --retry 4 --retry-delay 2 "$POLICY_URL" -o net23.pn
+
+          # These are the expected raw structure sizes for Vine's ARM64
+          # 128-bit NEON layout. Reject missing, truncated, or wrong files.
+          python3 - <<'PY'
+          from pathlib import Path
+
+          expected = {
+              "net59.vn": 25_224_784,
+              "net23.pn": 41_234_256,
+          }
+
+          for filename, expected_size in expected.items():
+              path = Path(filename)
+              if not path.is_file():
+                  raise SystemExit(f"ERROR: {filename} was not downloaded")
+              actual_size = path.stat().st_size
+              if actual_size != expected_size:
+                  raise SystemExit(
+                      f"ERROR: {filename} size mismatch: "
+                      f"expected {expected_size}, got {actual_size}"
+                  )
+              print(f"Verified {filename}: {actual_size:,} bytes")
+          PY
+
+          sha256sum net59.vn net23.pn
+          ls -lh net59.vn net23.pn
+
+      - name: Build Vine for Android ARM64 NEON DotProd
+        run: |
+          set -euo pipefail
+
+          make clean
+          make -j"$(nproc)" \
+            build=neon-dotprod \
+            CXX="$VINE_CXX" \
+            EXTRA_FLAGS="-mtune=cortex-a76" \
+            EXTRA_LDFLAGS="-static-libstdc++ -Wl,-z,max-page-size=16384"
+
+      - name: Verify Android Binary
+        run: |
+          set -euo pipefail
+
+          BIN="vine"
+          if [ ! -s "$BIN" ]; then
+            echo "::error::Android Vine binary was not produced"
+            exit 1
+          fi
+
+          mkdir -p dist/bin
+          cp "$BIN" dist/bin/vine
+          chmod +x dist/bin/vine
+
+          echo "Binary details:"
+          file dist/bin/vine
+
+          READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          OBJDUMP="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-objdump"
+
+          echo "Checking ELF architecture and PIE type..."
+          "$READELF" -hW dist/bin/vine | grep -E 'Class:|Data:|Machine:|Type:'
+
+          "$READELF" -hW dist/bin/vine | grep -q 'Machine:.*AArch64' || {
+            echo "::error::Binary is not AArch64"
+            exit 1
+          }
+
+          "$READELF" -hW dist/bin/vine | grep -q 'Type:.*DYN' || {
+            echo "::error::Binary is not a PIE executable"
+            exit 1
+          }
+
+          "$READELF" -lW dist/bin/vine | grep -Fq \
+            'Requesting program interpreter: /system/bin/linker64' || {
+              echo "::error::Android linker64 interpreter not found"
+              exit 1
+            }
+
+          echo "Checking 16 KiB PT_LOAD alignment..."
+          mapfile -t LOAD_ALIGNMENTS < <("$READELF" -lW dist/bin/vine | awk '$1 == "LOAD" { print $NF }')
+          if [ "${#LOAD_ALIGNMENTS[@]}" -eq 0 ]; then
+            echo "::error::No PT_LOAD segments found"
+            exit 1
+          fi
+
+          for ALIGN in "${LOAD_ALIGNMENTS[@]}"; do
+            if (( ALIGN < 0x4000 )); then
+              echo "::error::PT_LOAD alignment is below 16 KiB: $ALIGN"
+              exit 1
+            fi
+          done
+
+          echo "Checking static C++ runtime..."
+          if "$READELF" -d dist/bin/vine | grep -q 'libc++_shared.so'; then
+            echo "::error::Unexpected libc++_shared.so dependency"
+            exit 1
+          fi
+
+          echo "Checking generated NEON instructions..."
+          "$OBJDUMP" -d dist/bin/vine > "$RUNNER_TEMP/vine-disassembly.txt"
+          grep -Eq '\b(sdot|smull|saddlp|sqrdmulh|sqxtun|fmla|smax|smin)\b' \
+            "$RUNNER_TEMP/vine-disassembly.txt" || {
+              echo "::error::Expected ARM NEON instructions were not found"
+              exit 1
+            }
+
+          echo "AArch64 PIE, Android linker, 16 KiB alignment, static C++ runtime, and NEON checks passed."
+          ls -lh dist/bin/vine
+
+      - name: Prepare License and Network Attribution
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+
+          cp LICENSE dist/LICENSE-VINE-ENGINE.txt
+
+          curl -fL --retry 4 --retry-delay 2 \
+            https://raw.githubusercontent.com/vine-chess/vine-networks/main/LICENSE \
+            -o dist/LICENSE-VINE-NETWORKS.txt
+
+          cat > dist/NOTICE-VINE-NETWORKS.txt <<'NOTICE'
+          Vine neural network attribution
+
+          Network project: Vine Networks
+          Repository: https://github.com/vine-chess/vine-networks
+          License: Creative Commons Attribution-ShareAlike 4.0 International
+          License text: https://creativecommons.org/licenses/by-sa/4.0/
+
+          Embedded, unmodified network files:
+            - net59.vn (value network)
+            - net23.pn (policy network)
+
+          These network files are distributed separately from the Vine engine
+          source and retain their own license. The engine source is licensed
+          under GNU GPL version 3. The two licenses are not interchangeable.
+          NOTICE
+
+          test -s dist/LICENSE-VINE-ENGINE.txt
+          test -s dist/LICENSE-VINE-NETWORKS.txt
+          test -s dist/NOTICE-VINE-NETWORKS.txt
+          ls -lh dist/*.txt
+
+      - name: Upload Android Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Vine-Android-ARM64-NEON-DotProd
+          path: |
+            dist/bin/vine
+            dist/LICENSE-VINE-ENGINE.txt
+            dist/LICENSE-VINE-NETWORKS.txt
+            dist/NOTICE-VINE-NETWORKS.txt
+          if-no-files-found: error
+          retention-days: 14
