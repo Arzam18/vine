@@ -1,0 +1,24 @@
+Vine Android ARM64 NEON port
+
+Modified:
+- Makefile
+  - Added build=neon using -march=armv8-a+simd for a baseline ARM64 NEON build.
+  - Added build=neon-dotprod using -march=armv8.2-a+dotprod for the optimized Android artifact.
+  - Added EXTRA_LDFLAGS support so Android linker-only flags are not passed to every compile command.
+- src/util/simd.hpp
+  - Corrected the NEON madd_epi16 lane pairing to match x86 pairwise multiply-add.
+  - Added NEON rounded high multiply, saturating pack, and unsigned-by-signed dot accumulation.
+  - Added an exact unsigned-by-signed SDOT implementation with correction for ARM DotProd builds.
+  - Added NEON min/max and float32 FMA paths for the evaluation kernels.
+- .github/workflows/android.yml
+  - Added Android NDK r27c/API 24 ARM64 cross-build.
+  - Keeps CPU tuning in compile flags and static-runtime/16 KiB page-size options in link flags.
+  - Downloads and size-checks the two default networks, then embeds them via the original Makefile.
+  - Checks AArch64 PIE, Android linker, 16 KiB PT_LOAD alignment, static C++ runtime, and NEON instructions.
+  - Includes the engine GPL license and upstream network attribution/license notices in the artifact.
+
+Added:
+- ANDROID-ARM64-NEON-PORT.md
+- ANDROID-ARM64-NEON-CHANGELOG.txt
+
+No chess search, move generation, UCI, network architecture, or evaluation model parameters were intentionally changed.

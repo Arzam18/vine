@@ -7,6 +7,7 @@ OPTIMIZE ?= -O3 -flto
 
 FLAGS = -std=c++20 -fconstexpr-steps=100000000
 FLAGS += $(EXTRA_FLAGS)
+LDFLAGS += $(EXTRA_LDFLAGS)
 FLAGS += $(OPTIMIZE)
 
 DOWNLOAD_NETS = no
@@ -43,6 +44,10 @@ MAVX512 = $(MAVX2) -mavx512f -mavx512bw
 
 ifeq ($(build), native)
 	FLAGS += -march=native
+else ifeq ($(build), neon-dotprod)
+	FLAGS += -march=armv8.2-a+dotprod
+else ifeq ($(build), neon)
+	FLAGS += -march=armv8-a+simd
 else ifeq ($(findstring sse2, $(build)), sse2)
 	FLAGS += $(MSSE2)
 else ifeq ($(findstring ssse3, $(build)), ssse3)
@@ -79,7 +84,7 @@ datagen: all
 	$(CC) $(FLAGS) -c $< -o $@
 
 all: nets $(OBJS)
-	$(CXX) $(FLAGS) $(OBJS) -o $(EXE)
+	$(CXX) $(FLAGS) $(OBJS) $(LDFLAGS) -o $(EXE)
 
 clean:
 	rm -f $(OBJS)
