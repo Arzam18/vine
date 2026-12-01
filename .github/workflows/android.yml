@@ -1,3 +1,4 @@
+
 name: Build Android ARM64 NEON DotProd
 
 on:
@@ -49,28 +50,16 @@ jobs:
           echo "Downloading default policy network: net23.pn"
           curl -fL --retry 4 --retry-delay 2 "$POLICY_URL" -o net23.pn
 
-          # These are the expected raw structure sizes for Vine's ARM64
-          # 128-bit NEON layout. Reject missing, truncated, or wrong files.
-          python3 - <<'PY'
-          from pathlib import Path
-
-          expected = {
-              "net59.vn": 25_224_784,
-              "net23.pn": 41_234_256,
-          }
-
-          for filename, expected_size in expected.items():
-              path = Path(filename)
-              if not path.is_file():
-                  raise SystemExit(f"ERROR: {filename} was not downloaded")
-              actual_size = path.stat().st_size
-              if actual_size != expected_size:
-                  raise SystemExit(
-                      f"ERROR: {filename} size mismatch: "
-                      f"expected {expected_size}, got {actual_size}"
-                  )
-              print(f"Verified {filename}: {actual_size:,} bytes")
-          PY
+          # Do not hard-code file sizes: network files can be updated
+          # independently of the engine source. Verify both files exist
+          # and are non-empty, then record their hashes for this build.
+          for NET_FILE in net59.vn net23.pn; do
+            if [ ! -s "$NET_FILE" ]; then
+              echo "::error::Network file is missing or empty: $NET_FILE"
+              exit 1
+            fi
+            printf 'Verified %s: %s bytes\n' "$NET_FILE" "$(stat -c '%s' "$NET_FILE")"
+          done
 
           sha256sum net59.vn net23.pn
           ls -lh net59.vn net23.pn
